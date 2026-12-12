@@ -17,8 +17,8 @@ import (
 // once the owner finds and sets it. Most hives that cannot receive webhooks
 // can tell for themselves: they have never accepted a delivery, and the
 // payload URL GitHub would have to call names a host GitHub cannot reach (a
-// private, loopback, link-local or CGNAT address, or a tailnet, mDNS or
-// single-label name). Such a hive polls by design: no banner, and the status
+// private, loopback, link-local or CGNAT address, or an mDNS, private-network,
+// loopback or single-label name). Such a hive polls by design: no banner, and the status
 // names the reason. A hive that HAS accepted a delivery before, or that sees
 // rejected deliveries arrive, can be reached, so the #22441 banner stays.
 
@@ -131,8 +131,10 @@ func webhookPayloadUnreachableReason(payloadURL string) string {
 		switch {
 		case host == "localhost" || strings.HasSuffix(host, ".localhost"):
 			kind = "a loopback name"
-		case strings.HasSuffix(host, ".ts.net"):
-			kind = "a Tailscale tailnet name (*.ts.net)"
+		// No *.ts.net rule: Tailscale Funnel serves <machine>.<tailnet>.ts.net
+		// on the public internet, so the name alone does not say GitHub cannot
+		// reach it. A tailnet-only payload URL given as a 100.64/10 address is
+		// caught by the CGNAT rule above.
 		case strings.HasSuffix(host, ".local"):
 			kind = "a multicast DNS name (*.local)"
 		case strings.HasSuffix(host, ".internal"), strings.HasSuffix(host, ".home.arpa"):

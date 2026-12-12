@@ -213,10 +213,11 @@ func (s *Server) handleConfigGitHubWebhooks(w http.ResponseWriter, r *http.Reque
 			resp.AppOrgHooks, resp.AppRepoHooks = ghpkg.WebhookHookPermissions(info)
 		}
 	}
-	// A hook pointed at a payload host GitHub cannot reach (#23269) would
-	// never deliver, so one-click creation is not offered for it either.
-	notReachable := resp.Health.ReasonCode == ghpkg.WebhookReasonNotReachable
-	resp.CreateAvailable = resp.SecretConfigured && !resp.PollingOnly && !notReachable && resp.PayloadURL != "" && (resp.AppOrgHooks || (resp.AppRepoHooks && len(repos) > 0))
+	// Not gated on not_reachable (#23269): that is a guess from the payload
+	// host, and creating the hook is how a wrongly classified hive gets the
+	// first delivery that clears it. A hook at an unreachable URL only
+	// records failed deliveries on GitHub's side.
+	resp.CreateAvailable = resp.SecretConfigured && !resp.PollingOnly && resp.PayloadURL != "" && (resp.AppOrgHooks || (resp.AppRepoHooks && len(repos) > 0))
 	jsonResponse(w, resp)
 }
 

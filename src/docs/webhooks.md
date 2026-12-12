@@ -73,14 +73,18 @@ it (#23269) when both hold:
 - the payload URL (`dashboard.public_url`, else the hub dashboard URL) names a
   host GitHub cannot reach: a private (10/8, 172.16/12, 192.168/16, fc00::/7),
   loopback, link-local or CGNAT (100.64/10, Tailscale) address, or a
-  `*.ts.net`, `*.local`, `localhost`, `*.internal`, `*.home.arpa` or
-  single-label name. Only the literal host is read; no DNS lookup is made.
+  `*.local`, `localhost`, `*.internal`, `*.home.arpa` or single-label name.
+  Only the literal host is read; no DNS lookup is made. A `*.ts.net` name is
+  not classified: Tailscale Funnel serves it on the public internet, so a
+  tailnet hive without Funnel that uses its MagicDNS name keeps the banner
+  and sets `polling_only`.
 
 Such a hive raises neither banner. `/api/status.webhooks` reports
 `mode_reason_code: not_reachable` and `mode_reason: polling (webhooks not
-reachable from GitHub: payload URL host … is …)`, the health checks pass with
-that reason, and Settings → GitHub → Webhooks stops offering one-click hook
-creation. A hive whose deliveries worked and then stopped keeps the
+reachable from GitHub: payload URL host … is …)` and the health checks pass
+with that reason. One-click hook creation stays offered, since the
+classification is a guess from the host and the first accepted delivery is
+what clears it. A hive whose deliveries worked and then stopped keeps the
 `webhook-no-deliveries` banner whatever its payload host: that is the
 fixable outage.
 
