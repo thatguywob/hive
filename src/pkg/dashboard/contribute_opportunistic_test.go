@@ -1,8 +1,34 @@
 package dashboard
 
 import (
+	"log/slog"
 	"testing"
 )
+
+// TestOpportunisticWorkExcludesHeld pins #24533: an operator-held issue is never
+// listed, and held rows do not consume the leading "already up next" window.
+func TestOpportunisticWorkExcludesHeld(t *testing.T) {
+	setupContributeEnv(t)
+	s := NewServer(0, slog.Default())
+	s.RegisterAPI(testDeps(t))
+
+	s.statusMu.Lock()
+	s.status = seedActionable("acme/repo", 6) // issues 1..6
+	s.statusMu.Unlock()
+	s.deps.Config.Hub.ContributeQueueHold = []string{"acme/repo#2", "acme/repo#6"}
+
+	// Offerable order is 1,3,4,5; the front window hides 1,3,4, leaving only #5.
+	got := s.contributeHub.OpportunisticWork(0)
+	if len(got) != 1 || got[0].Number != 5 {
+		t.Fatalf("OpportunisticWork = %+v, want only #5", got)
+	}
+
+	// Every offerable issue held: nothing to show.
+	s.deps.Config.Hub.ContributeQueueHold = []string{"acme/repo#1", "acme/repo#2", "acme/repo#3", "acme/repo#4", "acme/repo#5", "acme/repo#6"}
+	if got := s.contributeHub.OpportunisticWork(0); len(got) != 0 {
+		t.Fatalf("all issues held: OpportunisticWork = %+v, want none", got)
+	}
+}
 
 // ── opportunisticHeat ─────────────────────────────────────────────────────────
 

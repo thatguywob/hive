@@ -1,0 +1,1 @@
+- The "Opportunistic work" panel and `GET /api/contribute/opportunistic` no longer list issues an operator has put on queue hold; held issues also no longer take up the "already up next" window that the panel hides ([#24533](https://github.com/hivecommons/hive/issues/24533)).

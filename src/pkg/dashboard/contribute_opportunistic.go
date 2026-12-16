@@ -49,6 +49,8 @@ type OpportunisticItem struct {
 // the SAME admissible set as ReadyQueue — every item here already passed the
 // admission / cooldown / disabled-repo / in-flight exclusions — so anything shown
 // is really grabbable, and adding it to the queue only changes OFFER PRIORITY.
+// ReadyQueue also returns operator-held rows (tagged Held, for the queue card's
+// greyed-out display); those are never offered, so they are dropped here.
 //
 // Heat proxy (honest scope): the hub does not carry per-issue comment/reaction
 // counts on the actionable set, so a true engagement "heat" is not readily
@@ -67,7 +69,15 @@ func (h *ContributeWSHub) OpportunisticWork(limit int) []OpportunisticItem {
 	// Start from the admissible ready set (a generous slice so we can rank a real
 	// pool, then trim). Reusing ReadyQueue guarantees identical admission semantics
 	// — nothing appears here that would not appear as ready work.
-	ready := h.ReadyQueue(readyQueueDefaultLimit)
+	// Held rows are dropped BEFORE the front window is taken so they cannot use up
+	// its places; filtering reuses the slice's backing array (no allocation).
+	all := h.ReadyQueue(readyQueueDefaultLimit)
+	ready := all[:0]
+	for _, it := range all {
+		if !it.Held {
+			ready = append(ready, it)
+		}
+	}
 	if len(ready) == 0 {
 		return out
 	}
@@ -75,7 +85,7 @@ func (h *ContributeWSHub) OpportunisticWork(limit int) []OpportunisticItem {
 	// Exclude items already near the FRONT of the ready queue — those are already
 	// "up next", not an opportunity to discover. We skip the leading window (the
 	// portion an operator would already see without scrolling) and consider the
-	// rest. Everything in `ready` is admissible, so this is purely a "don't show
+	// rest. Everything left in `ready` is offerable, so this is purely a "don't show
 	// what's already queued at the top" filter.
 	skipFront := opportunisticFrontWindow
 	if skipFront > len(ready) {
