@@ -160,6 +160,27 @@ func LoadWithDashboardOverlayForHub(path string) (*Config, error) {
 	return loadWithDashboardOverlay(path, ValidateOptions{RequireAgents: false})
 }
 
+// overlayIsFull reports whether a dashboard overlay looks like a full hive
+// config (the check the entrypoint and validateSaveGuard apply).
+func overlayIsFull(overlay *Config) bool {
+	return overlay.Project.Org != "" && len(overlay.Agents) > 0
+}
+
+// adoptOverlayPausedRepos adopts only pause state from an overlay that is
+// reconciled with the config file as read (#24284); watched repositories stay
+// authoritative from the config file, and a later primary edit still wins. A
+// full overlay without paused_repos represents an empty list (the last repo
+// was resumed); a partial overlay must set the field explicitly.
+func adoptOverlayPausedRepos(cfg, overlay *Config, decoded *decodedOverlay, primaryData []byte) {
+	if primaryData == nil || !overlayReconciledWith(decoded, primaryData) ||
+		!strings.EqualFold(cfg.Project.Org, overlay.Project.Org) {
+		return
+	}
+	if overlay.Project.PausedRepos != nil || overlayIsFull(overlay) {
+		cfg.Project.PausedRepos = overlay.Project.PausedRepos
+	}
+}
+
 func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Config, error) {
 	cfg, err := loadWithOverrides(path, "", validateOpts)
 	if err != nil {
@@ -296,17 +317,10 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 			"agents", cfg.RemovedAgents,
 		)
 	}
-	// Adopt only pause state, not the overlay's watched repositories. A full
-	// saved overlay without paused_repos represents an empty list (the last
-	// repo was resumed); a partial overlay must set the field explicitly.
-	if primaryData != nil && overlayReconciledWith(decoded, primaryData) &&
-		strings.EqualFold(cfg.Project.Org, overlay.Project.Org) &&
-		(overlay.Project.PausedRepos != nil || len(overlay.Agents) > 0) {
-		cfg.Project.PausedRepos = overlay.Project.PausedRepos
-	}
+	adoptOverlayPausedRepos(cfg, &overlay, decoded, primaryData)
 	// Guard: the overlay must look like a full hive config (same check the
 	// entrypoint and validateSaveGuard apply) before we trust its agents.
-	if overlay.Project.Org == "" || len(overlay.Agents) == 0 {
+	if !overlayIsFull(&overlay) {
 		return cfg, cfg.validateJobAffinities()
 	}
 	// Overlay agents win — they carry the reconciled pack-behavior fields.

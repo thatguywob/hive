@@ -145,6 +145,9 @@ func TestSave_ReadOnlySourceKubernetesWritesOverlay(t *testing.T) {
 }
 
 func TestRepoPauseSurvivesReloadFromReadOnlySeed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod does not restrict root")
+	}
 	f := setupOverlayCarry(t, overlayCarrySeed, overlayCarrySeed, true)
 	dir := filepath.Dir(f.seed)
 	// The seed must be read-only without making the durable layers read-only.

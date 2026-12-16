@@ -308,6 +308,9 @@ func (c *Config) writeLocked() error {
 		// does not discard the saved changes. A later primary edit still wins.
 		if IsKubernetesPod() && c.disk != nil {
 			if base, ok := c.disk.sums[ResolvedConfigPath(c.SourcePath)]; ok {
+				// Deliberately fail the save: the runtime and overlay layers
+				// hold the new state, but an overlay still anchored to the old
+				// hash would be discarded on the next reload.
 				if err := c.saveDashboardOverlayFor(&base); err != nil {
 					return err
 				}
