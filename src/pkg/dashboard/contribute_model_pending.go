@@ -102,10 +102,11 @@ func (s *wsSession) settleModelPending(msg WSMessage, now time.Time) (stop bool)
 		c.mu.Lock()
 		c.modelPendingSince = time.Time{}
 		if msg.Model != "" {
-			c.model, c.modelSource, c.resolvedModel = msg.Model, source, resolved
+			c.model = msg.Model
 			if c.profile != nil {
-				c.profile.Model, c.profile.ModelSource, c.profile.ResolvedModel = msg.Model, source, resolved
+				c.profile.Model = msg.Model
 			}
+			c.setModelSourceLocked(source, resolved, sanitizeResolvedModelSource(c.cliBackend, resolved, msg.ResolvedModelSource))
 		}
 		c.mu.Unlock()
 		h.logger.Info("[contribute-ws] pending relay reported an accepted model",

@@ -1,0 +1,1 @@
+- LiteLLM contributors now show up under the upstream model in live activity, fleet views, and rankings when their proxy lists the same upstream for every deployment of an alias. Ambiguous aliases stay unranked unless the relay records which model served the run ([#24853](https://github.com/hivecommons/hive/issues/24853)).

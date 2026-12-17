@@ -3804,6 +3804,15 @@ function requestWork(hub, trigger, expectedConnectGeneration = null) {
     return false;
   }
   invalidateReadyRetry(hub, `superseded by ${trigger}`);
+  const lookup = refreshLiteLLMModelInfo();
+  if (lookup) {
+    const generation = hub.connectGeneration;
+    const retry = hub.readyRetryGeneration;
+    lookup.then(() => {
+      if (retry === hub.readyRetryGeneration) inConsoleHub(hub, () => requestWork(hub, trigger, generation));
+    });
+    return false;
+  }
   const request = ++hub.readyRequestSeq;
   // A retry is the same question asked again; only the first ask per trigger is
   // worth a line, and it names the hive so several connections can be told apart.
@@ -7854,23 +7863,74 @@ function reportedModelSource() {
   return MODEL_SOURCE_UNKNOWN;
 }
 
-// modelSourceFields returns model_source and, for a router alias whose
-// recorded response metadata names a different upstream model, resolved_model
-// (#23358). Both additive: an older hub ignores them, and resolved_model is
-// omitted whenever it is not known, never guessed from the alias.
+// Cache the proxy's deployment list across connections and idle polls. A
+// failed refresh replaces the old answer; never use stale config for a new
+// task. Do not refresh in the middle of a task (including on reconnect).
+const LITELLM_MODEL_INFO_ENDPOINT = BACKEND === 'litellm' ? process.env.HIVE_LITELLM_ENDPOINT : '';
+const LITELLM_MODEL_INFO_KEY = LITELLM_MODEL_INFO_ENDPOINT ? process.env.HIVE_LITELLM_API_KEY : '';
+const LITELLM_MODEL_INFO_TTL_MS = 60_000;
+let litellmModelInfo = { upstreams: null, expiresAt: 0, pending: null };
+
+async function fetchLiteLLMUpstreams() {
+  const url = new URL(LITELLM_MODEL_INFO_ENDPOINT);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/model/info`;
+  url.search = '';
+  url.hash = '';
+  const headers = LITELLM_MODEL_INFO_KEY ? { Authorization: `Bearer ${LITELLM_MODEL_INFO_KEY}` } : {};
+  const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(2000) });
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  const info = await response.json();
+  if (!Array.isArray(info?.data)) return null;
+  const upstreams = new Map();
+  for (const entry of info.data) {
+    const alias = entry?.model_name;
+    if (typeof alias !== 'string' || !alias) continue;
+    const model = entry.litellm_params?.model;
+    const concrete = typeof model === 'string' && /^[a-z0-9][a-z0-9._:/@+-]{0,255}$/i.test(model);
+    // One unknown or disagreeing deployment makes the entire alias ambiguous.
+    if (!concrete || (upstreams.has(alias) && upstreams.get(alias) !== model)) upstreams.set(alias, '');
+    else upstreams.set(alias, model);
+  }
+  return upstreams;
+}
+
+function refreshLiteLLMModelInfo() {
+  if (!LITELLM_MODEL_INFO_ENDPOINT || currentTask || Date.now() < litellmModelInfo.expiresAt) return null;
+  if (!litellmModelInfo.pending) {
+    litellmModelInfo.pending = fetchLiteLLMUpstreams().catch(() => null).then(upstreams => {
+      litellmModelInfo = { upstreams, expiresAt: Date.now() + LITELLM_MODEL_INFO_TTL_MS, pending: null };
+    });
+  }
+  return litellmModelInfo.pending;
+}
+
+// A router alias gets an upstream only from a recorded response, a router
+// request log, or an unambiguous LiteLLM deployment. Never guess from its name.
 function modelSourceFields() {
   const source = reportedModelSource();
   const out = { model_source: source };
   if (source !== MODEL_SOURCE_ROUTER_ALIAS) return out;
   const model = effectiveModel();
   const up = detectedUpstream.model;
-  // #23795: with no recorded upstream, the opt-in router request log may
-  // name it; routerUsageResolvedFields is {} when that adapter is off.
-  if (!up || detectedUpstream.forModel !== model) return Object.assign(out, routerUsageResolvedFields(model));
-  const slash = model.indexOf('/');
-  const bare = slash > 0 ? model.slice(slash + 1) : model;
-  if (up !== model && up !== bare) out.resolved_model = up;
-  return out;
+  if (up && detectedUpstream.forModel === model) {
+    const slash = model.indexOf('/');
+    const bare = slash > 0 ? model.slice(slash + 1) : model;
+    if (up !== model && up !== bare) {
+      out.resolved_model = up;
+      return out;
+    }
+  }
+  const proxyModel = litellmModelInfo.upstreams?.get(model);
+  if (proxyModel) {
+    out.resolved_model = proxyModel;
+    out.resolved_model_source = 'proxy_config';
+    return out;
+  }
+  return Object.assign(out, routerUsageResolvedFields(model));
 }
 
 // --- Router request-log adapters (#23795) -----------------------------------
@@ -15584,7 +15644,15 @@ function handleMessage(data, hub) {
   try { msg = JSON.parse(data); } catch (_) { return; }
 
   switch (msg.type) {
-    case 'auth_challenge':
+    case 'auth_challenge': {
+      const lookup = refreshLiteLLMModelInfo();
+      if (lookup) {
+        const socket = hub.ws;
+        lookup.then(() => {
+          if (hub.ws === socket && socket?.readyState === WebSocket.OPEN) inConsoleHub(hub, () => handleMessage(data, hub));
+        });
+        break;
+      }
       // Always replies on the SAME hub that challenged us, regardless of
       // currentTask/activeHubIndex — send() would route elsewhere.
       sendTo(hub, {
@@ -15627,6 +15695,7 @@ function handleMessage(data, hub) {
         team: optInTeamMetadata(),
       });
       break;
+    }
 
     case 'auth_ok':
       // The hive names itself: its hostname is minted once at claim time and

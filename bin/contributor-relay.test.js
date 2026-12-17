@@ -19941,23 +19941,6 @@ test('auto-update: same-sha loop guard stops a second re-exec', () => {
   teardown(relay);
 });
 
-(async () => {
-  for (const [name, fn] of only ? tests.filter(([n]) => n.includes(only)) : tests) {
-    try {
-      await fn();
-      console.log(`ok   ${name}`);
-    } catch (e) {
-      failed++;
-      console.error(`FAIL ${name}`);
-      console.error(`     ${e.message}`);
-    }
-  }
-  console.log(`\n${tests.length - failed}/${tests.length} passed`);
-  // waitForCLI() schedules polling timers that would otherwise keep the event
-  // loop alive well past the last assertion; exit explicitly.
-  process.exit(failed ? 1 : 0);
-})();
-
 // ---------------------------------------------------------------------------
 // hivecommons/hive#7841 — a verdict on the pane is acted on within seconds,
 // not at the next 120 s progress tick.
@@ -24725,6 +24708,68 @@ test('#23358 a litellm route is router_alias and its recorded response model is 
   }
 });
 
+for (const [scenario, models, status, expected] of [
+  ['unanimous', ['openai/glm-5.3', 'openai/glm-5.3'], 200, 'openai/glm-5.3'],
+  ['cold ready', ['openai/glm-5.3'], 200, 'openai/glm-5.3'],
+  ['mixed upstreams', ['openai/glm-5.3', 'openai/other'], 200, undefined],
+  ['incomplete deployment', ['openai/glm-5.3', null], 200, undefined],
+  ['denied', [], 403, undefined],
+  ['redirect refused', ['openai/glm-5.3'], 302, undefined],
+  ['timeout', [], 0, undefined],
+]) {
+  test(`#24853 LiteLLM ready and completion: ${scenario}`, async () => {
+    const seen = [];
+    const server = require('http').createServer((req, res) => {
+      seen.push([req.method, req.url, req.headers.authorization]);
+      if (!status) return; // Let the relay's request deadline expire.
+      if (status === 302) res.setHeader('Location', '/not-model-info');
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [
+        { model_name: 'unrelated', litellm_params: { model: 'openai/other' } },
+        ...models.map(model => ({ model_name: 'team/glm', litellm_params: { model, api_key: 'upstream-secret' } })),
+      ] }));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const relay = loadRelay({ backend: 'litellm', model: 'team/glm', env: {
+      HIVE_LITELLM_ENDPOINT: `http://127.0.0.1:${server.address().port}/proxy/`,
+      HIVE_LITELLM_API_KEY: 'local-proxy-secret',
+    } });
+    try {
+      const hub = relay.getHubs()[0];
+      const deadline = Date.now() + (status ? 1000 : 4000);
+      const frame = async type => {
+        while (Date.now() < deadline) {
+          const found = relay.__sent.find(m => m.type === type);
+          if (found) return found;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.fail(`missing ${type}`);
+      };
+      const reports = [];
+      if (scenario !== 'cold ready') {
+        relay.handleMessage(JSON.stringify({ type: 'auth_challenge' }), hub);
+        reports.push(await frame('auth_response'));
+      }
+      relay.requestWork(hub, 'test');
+      reports.push(await frame('ready'));
+      relay.setCurrentTask({ task_id: 'litellm-final', task_gen: 1, kind: 'issue', repo: 'x/y', number: 1 });
+      relay.finishCurrentTask({ completionSignal: 'verdict', summary: 'done', tmuxLines: [], prURL: null, noWork: null });
+      reports.push(await frame('task_complete'));
+      for (const report of reports) {
+        assert.strictEqual(report.model_source, 'router_alias');
+        assert.strictEqual(report.resolved_model, expected);
+        assert.strictEqual(report.resolved_model_source, expected ? 'proxy_config' : undefined);
+        assert.doesNotMatch(JSON.stringify(report), /local-proxy-secret|upstream-secret/);
+      }
+      assert.deepStrictEqual(seen, [['GET', '/proxy/model/info', 'Bearer local-proxy-secret']]);
+    } finally {
+      teardown(relay);
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+}
+
 test('#23358 a pi custom provider with its own baseUrl is router_alias', () => {
   const scratchRoot = path.join(__dirname, '..', '.relay-test-tmp');
   fs.mkdirSync(scratchRoot, { recursive: true });
@@ -25670,3 +25715,21 @@ test('rework fan-out: subagent failure reported via HIVE_REWORK_FAILED marker', 
     assert.strictEqual(relay.activeReworkSubagents?.size || 0, 0, 'subagent should be removed after failure');
   } finally { console.log = log; teardown(relay); }
 });
+
+(async () => {
+  const selected = only ? tests.filter(([n]) => n.includes(only)) : tests;
+  for (const [name, fn] of selected) {
+    try {
+      await fn();
+      console.log(`ok   ${name}`);
+    } catch (e) {
+      failed++;
+      console.error(`FAIL ${name}`);
+      console.error(`     ${e.message}`);
+    }
+  }
+  console.log(`\n${selected.length - failed}/${selected.length} passed`);
+  // waitForCLI() schedules polling timers that would otherwise keep the event
+  // loop alive well past the last assertion; exit explicitly.
+  process.exit(failed ? 1 : 0);
+})();

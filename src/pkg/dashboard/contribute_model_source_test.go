@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	ghpkg "github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/modelfamily"
 )
 
 // contribute_model_source_test.go - hivecommons/hive#23356 (hub child
@@ -55,6 +58,13 @@ func TestSanitizeResolvedModelOnlyForRouterAlias(t *testing.T) {
 
 func authWithModelSource(t *testing.T, s *Server, ts *httptest.Server, username, source, resolved string) (*websocket.Conn, map[string]string) {
 	t.Helper()
+	return authWithModelReport(t, s, ts, username, WSMessage{
+		CLIBackend: "omp", Model: "9router/hive-free", ModelSource: source, ResolvedModel: resolved,
+	})
+}
+
+func authWithModelReport(t *testing.T, s *Server, ts *httptest.Server, username string, msg WSMessage) (*websocket.Conn, map[string]string) {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/contribute/register", strings.NewReader(`{"github_username":"`+username+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -68,11 +78,10 @@ func authWithModelSource(t *testing.T, s *Server, ts *httptest.Server, username,
 		t.Fatalf("dial: %v", err)
 	}
 	readMsg(t, conn) // auth_challenge
-	conn.WriteJSON(WSMessage{
-		Type: "auth_response", RegistrationToken: reg["registration_token"],
-		CLIBackend: "omp", Model: "9router/hive-free",
-		ModelSource: source, ResolvedModel: resolved,
-	})
+	msg.Type, msg.RegistrationToken = "auth_response", reg["registration_token"]
+	if err := conn.WriteJSON(msg); err != nil {
+		t.Fatalf("send auth: %v", err)
+	}
 	readMsg(t, conn) // auth_ok
 	return conn, reg
 }
@@ -233,6 +242,66 @@ func TestTerminalFrameModelSourceBooked(t *testing.T) {
 		}
 		conn.Close()
 		ts.Close()
+	}
+}
+
+func TestLiteLLMProxyConfigRunAttribution(t *testing.T) {
+	for _, upstream := range []string{"openai/glm-5.3", ""} {
+		t.Run(upstream, func(t *testing.T) {
+			path := scratchRunLog(t)
+			s, ts := setupWSTest(t)
+			defer ts.Close()
+			const user = "litellm-model-source"
+			const alias = "team/glm"
+			conn, reg := authWithModelReport(t, s, ts, user, WSMessage{
+				CLIBackend: "litellm", Model: alias, ModelSource: modelSourceRouterAlias,
+				ResolvedModel: "openai/previous", ResolvedModelSource: resolvedModelSourceProxyConfig,
+			})
+			defer conn.Close()
+			holder := mustConn(t, s.contributeHub, reg["contributor_id"])
+			holder.mu.Lock()
+			holder.currentTask = &WSTaskAssign{TaskID: "proxy-alias", Kind: "issue", Repo: "acme/widgets", Number: 1}
+			holder.mu.Unlock()
+			source, statsModel := resolvedModelSourceProxyConfig, "glm-5.3"
+			if upstream == "" {
+				source, statsModel = "", modelStatsUnresolvedAlias
+			}
+			if err := conn.WriteJSON(WSMessage{
+				Type: "task_complete", Result: "completed", TaskID: "proxy-alias",
+				ModelSource: modelSourceRouterAlias, ResolvedModel: upstream, ResolvedModelSource: source,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var rec TaskRunRecord
+			waitFor(t, func() bool {
+				recs, err := readTaskRunsForUser(path, user, time.Hour, 10)
+				if err != nil || len(recs) == 0 {
+					return false
+				}
+				rec = recs[0]
+				return true
+			}, "LiteLLM run record")
+			if rec.ResolvedModel != upstream || rec.ResolvedModelSource != source {
+				t.Fatalf("booked model = %q (%q), want %q (%q)", rec.ResolvedModel, rec.ResolvedModelSource, upstream, source)
+			}
+			// Supply the verified linkage the projection uses, without a GitHub call.
+			rec.PRURL, rec.PRVerified = "https://github.com/acme/widgets/pull/1", true
+			now := time.Now()
+			pr := ghpkg.PullRequest{Repo: "acme/widgets", Number: 1, HiveAttributed: true, HiveModel: alias, HiveBackend: "litellm", CreatedAt: now.Add(-time.Minute), MergedAt: now}
+			prs, runs := (*Server)(nil).modelStatsEfforts([]ghpkg.PullRequest{pr}, []TaskRunRecord{rec})
+			summary := modelOnlySummary(t, prs, now)
+			wantRow := statsModel
+			if upstream == "" {
+				wantRow = modelfamily.Unknown
+			}
+			if len(summary.Rows) != 1 || summary.Rows[0].Model != wantRow || summary.Rows[0].PRs != 1 {
+				t.Fatalf("PR summary = %+v, want one PR under %q", summary.Rows, wantRow)
+			}
+			row := effectiveConfigRow(groupedRunConfig(runs[0].EffectiveRunConfig()))
+			if row.Model != statsModel || row.CLI != "litellm" || unattributedStatsModel(row.Model) != (upstream == "") {
+				t.Fatalf("effective model/route = %+v, want %q via litellm", row, statsModel)
+			}
+		})
 	}
 }
 
@@ -455,6 +524,7 @@ func TestCCModelWithSource_Behaviour(t *testing.T) {
 const out = {
   unresolved: ccModelWithSource({model: '9router/hive-free', model_source: 'router_alias'}),
   resolved: ccModelWithSource({model: '9router/hive-free', model_source: 'router_alias', resolved_model: 'gpt-5.6-terra'}),
+  proxy: ccModelWithSource({model: 'team/glm', model_source: 'router_alias', resolved_model: 'openai/glm-5.3', resolved_model_source: 'proxy_config'}),
   observed: ccModelWithSource({model: 'gpt-5.6-terra', model_source: 'observed', resolved_model: 'x'}),
   configured: ccModelWithSource({model: 'm', model_source: 'configured'}),
   unknown: ccModelWithSource({model: 'm', model_source: 'unknown'}),
@@ -463,6 +533,7 @@ const out = {
   escaped: ccModelWithSource({model: '<b>', model_source: 'router_alias', resolved_model: '"x"'}),
   override: ccModelWithSource({model_source: 'router_alias'}, 'exec'),
   history: ccFormatLoadout({cli: 'omp', model: 'r/a', model_source: 'router_alias', effort: 'high', effort_source: 'observed'}, 'feed-cli'),
+  proxyActivity: ccFormatLoadout({cli: 'litellm', model: 'team/glm', model_source: 'router_alias', resolved_model: 'openai/glm-5.3', resolved_model_source: 'proxy_config'}, 'ref'),
   feedUnknown: ccFormatLoadout({cli: 'omp', model: '9router/hive-free', model_source: 'unknown'}, 'ref'),
 };
 console.log(JSON.stringify(out));
@@ -476,15 +547,17 @@ console.log(JSON.stringify(out));
 		t.Fatalf("decode %q: %v", raw, err)
 	}
 	want := map[string]string{
-		"unresolved": "9router/hive-free &middot; router alias (upstream unknown)",
-		"resolved":   "9router/hive-free &rarr; gpt-5.6-terra",
-		"observed":   "gpt-5.6-terra",
-		"configured": "m",
-		"unknown":    "m &middot; model source unknown",
-		"absent":     "m",
-		"none":       "",
-		"override":   "exec &middot; router alias (upstream unknown)",
-		"history":    ` <span class="feed-cli">via omp CLI with r/a &middot; router alias (upstream unknown) (high &middot; observed)</span>`,
+		"unresolved":    "9router/hive-free &middot; router alias (upstream unknown)",
+		"resolved":      "9router/hive-free &rarr; gpt-5.6-terra",
+		"proxy":         "glm-5.3 via LiteLLM",
+		"proxyActivity": ` <span class="ref">glm-5.3 via LiteLLM</span>`,
+		"observed":      "gpt-5.6-terra",
+		"configured":    "m",
+		"unknown":       "m &middot; model source unknown",
+		"absent":        "m",
+		"none":          "",
+		"override":      "exec &middot; router alias (upstream unknown)",
+		"history":       ` <span class="feed-cli">via omp CLI with r/a &middot; router alias (upstream unknown) (high &middot; observed)</span>`,
 		// #23794: a model the relay gave no provenance for is never shown
 		// as a concrete model on the feed line.
 		"feedUnknown": ` <span class="ref">via omp CLI with 9router/hive-free &middot; model source unknown</span>`,

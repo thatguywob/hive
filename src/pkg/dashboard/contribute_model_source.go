@@ -53,6 +53,23 @@ func sanitizeResolvedModel(source, resolved string) string {
 	return sanitizeCapabilityField(resolved)
 }
 
+const resolvedModelSourceProxyConfig = "proxy_config"
+
+func sanitizeResolvedModelSource(backend, resolved, source string) string {
+	if backend == "litellm" && resolved != "" && source == resolvedModelSourceProxyConfig {
+		return resolvedModelSourceProxyConfig
+	}
+	return ""
+}
+
+// setModelSourceLocked replaces both the upstream and its provenance together.
+func (c *ContributorConnection) setModelSourceLocked(source, resolved, resolvedSource string) {
+	c.modelSource, c.resolvedModel, c.resolvedModelSource = source, resolved, resolvedSource
+	if c.profile != nil {
+		c.profile.ModelSource, c.profile.ResolvedModel, c.profile.ResolvedModelSource = source, resolved, resolvedSource
+	}
+}
+
 // modelSourceLabel renders a model name with its identity provenance for the
 // fleet, activity and run-history views (hivecommons/hive#23360). A router
 // alias with no recorded upstream reads "alias · router alias (upstream
